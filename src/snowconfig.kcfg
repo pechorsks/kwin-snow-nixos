@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    SPDX-FileCopyrightText: 2026 Joep Admiraal <joep@groovytunes.nl>
+    SPDX-License-Identifier: GPL-2.0-or-later
+
+    Changed in December 2026 for the NixOS fork; see README.md, "This fork".
+
+    The effect's knobs, as the two tables in .scratch/snow-effect/spec.md state
+    them. The group is [Effect-snow] because the effect is named `snow`, which
+    under KF6 is the basename of its plugin file; see
+    docs/adr/0004-effect-identity-is-the-plugin-filename.md.
+
+    Every default here is also a default in Snow::Settings (src/settings.h),
+    which is what the simulation actually reads and what the tests work from.
+    The two have to agree and nothing in the toolchain makes them, because the
+    schema is where a KCM's "Defaults" button reads from and the struct is where
+    everything else reads from; tests/settingstest.cpp is what checks it.
+
+    The ranges are the spec's where the spec states one, and guards against a
+    hand-edited kwinrc where it does not: KConfigXT clamps on read, which is the
+    one place a nonsense value can be stopped before the simulation sees it.
+-->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+                          http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <!-- The KConfig object is handed in rather than opened by name: the effect
+       passes KWin's own kwinrc, which is the object KWin reparses before it
+       calls reconfigure(). See Snow::configuredSettings(). -->
+  <kcfgfile arg="true"/>
+
+  <group name="Effect-snow">
+    <!-- Basic: what it looks like. -->
+
+    <entry name="snowOnWindows" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <entry name="snowOnPanels" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <entry name="snowOnDesktop" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <!-- The choice names are what is written to kwinrc, so they are spelled
+         the way the spec spells them rather than the way C++ would. -->
+    <entry name="flakeStyle" type="Enum">
+      <choices>
+        <choice name="blob"/>
+        <choice name="crystal"/>
+        <choice name="depth"/>
+        <choice name="realistic"/>
+      </choices>
+      <default>realistic</default>
+    </entry>
+
+    <!-- Whether crystal Flakes tumble in three dimensions. Only the crystal
+         style is drawn any differently; see Snow::Settings::tumbleFlakes. -->
+    <entry name="tumbleFlakes" type="Bool">
+      <default>false</default>
+    </entry>
+
+    <entry name="capStyle" type="Enum">
+      <choices>
+        <choice name="shaded"/>
+        <choice name="contour"/>
+      </choices>
+      <default>contour</default>
+    </entry>
+
+    <!-- Real rather than whole so that the light end can go below 1, the old
+         minimum: an integer written by an earlier version reads as the same
+         density it always was. The KCM offers it as notches; see DensitySlider. -->
+    <entry name="density" type="Double">
+      <default>5</default>
+      <min>0.1</min>
+      <max>10</max>
+    </entry>
+
+    <!-- Whether Flakes are drawn over windows, or only on the desktop behind
+         them. Only a drawing choice: neither setting changes where the snow
+         lands. See Snow::Settings::flakesInFrontOfWindows. -->
+    <entry name="flakesInFrontOfWindows" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <!-- Keep snowing while a fullscreen window is focused, while idle and out
+         of season; only a monitor completely covered by a window stops. See
+         Snow::Settings::alwaysSnow. -->
+    <entry name="alwaysSnow" type="Bool">
+      <default>false</default>
+    </entry>
+
+    <!-- Advanced: how it behaves. -->
+
+    <entry name="fallSpeed" type="Int">
+      <default>5</default>
+      <min>1</min>
+      <max>10</max>
+    </entry>
+
+    <entry name="windStrength" type="Int">
+      <default>4</default>
+      <min>0</min>
+      <max>10</max>
+    </entry>
+
+    <!-- Whether a window moved quickly sideways loses snow off its trailing
+         edge. See Snow::Settings::shakeOffSnow and Snow::Catcher::shed. -->
+    <entry name="shakeOffSnow" type="Bool">
+      <default>true</default>
+    </entry>
+
+    <!-- Percent of the window's width a fling wears off its trailing edge.
+         See Snow::Settings::shedReach and Snow::Catcher::shed. -->
+    <entry name="shedReach" type="Int">
+      <default>50</default>
+      <min>10</min>
+      <max>100</max>
+    </entry>
+
+    <!-- Logical pixels, never device ones (ADR-0001). -->
+    <entry name="maxDepth" type="Int">
+      <default>8</default>
+      <min>1</min>
+      <max>200</max>
+    </entry>
+
+    <!-- Logical pixels a second; 0 is permanent accumulation. Under the rate
+         snow arrives at, which is what makes it accumulate at all rather than
+         melt as fast as it lands; see Snow::Settings::meltRate. -->
+    <entry name="meltRate" type="Double">
+      <default>0.2</default>
+      <min>0</min>
+      <max>100</max>
+    </entry>
+
+    <!-- The upper bound is the one Snow::frameInterval() clamps to, which is
+         past the fastest display anyone has and so reads as "no cap". 0
+         matches each display's refresh rate; see Snow::Settings. -->
+    <entry name="frameRateCap" type="Int">
+      <default>0</default>
+      <min>0</min>
+      <max>240</max>
+    </entry>
+
+    <!-- Only snow between two days of the year; off means all year. See
+         Snow::Settings::seasonal and Snow::inSeason(). -->
+    <entry name="seasonal" type="Bool">
+      <default>false</default>
+    </entry>
+
+    <!-- Days of the year with no year, written MM-DD, both ends included. A
+         start later in the year than the end wraps over New Year; a start
+         equal to the end is all year. KConfigXT has no type for this, so a
+         value that is not a day is caught in Snow::configuredSettings(). -->
+    <entry name="seasonStart" type="String">
+      <default>11-15</default>
+    </entry>
+
+    <entry name="seasonEnd" type="String">
+      <default>01-15</default>
+    </entry>
+  </group>
+</kcfg>
