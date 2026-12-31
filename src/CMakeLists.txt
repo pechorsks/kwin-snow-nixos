@@ -7,6 +7,7 @@ add_library(snow MODULE)
 
 target_sources(snow PRIVATE
     cap.cpp
+    capitems.cpp
     cappainter.cpp
     catcher.cpp
     catcherregistry.cpp

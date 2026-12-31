@@ -61,6 +61,7 @@ private Q_SLOTS:
     void theProfileImageIsAnOpaqueBandAndABrightEdge();
     void theProfileImageDarkensDownward();
     void aCapMeshStaysWithinItsHeadroomAndItsCatcher();
+    void aCapImageIsTheMeshPaintedIntoPixels();
 };
 
 void CapTest::theCornerRampIsOutOfTheWayInTheMiddle()
@@ -357,6 +358,35 @@ void CapTest::theProfileImageDarkensDownward()
         QVERIFY(here <= previous);
         previous = here;
     }
+}
+
+void CapTest::aCapImageIsTheMeshPaintedIntoPixels()
+{
+    const QImage profile = capProfileImage();
+    const Snowline full = levelSnowline(s_catcherWidth, 8);
+    qreal rise = 0;
+    for (const qreal scale : {1.0, 1.5}) {
+        const QImage image = capImage(full, s_catcherWidth, CapStyle::Shaded, false, 8, scale, profile, rise);
+        QCOMPARE(image.width(), int(std::ceil(s_catcherWidth * scale)));
+        // Starts a whole number of device pixels up, enough for the feather.
+        QVERIFY(std::abs(rise * scale - std::round(rise * scale)) < 1e-9);
+        QVERIFY(rise >= capHeadroom(8) - 1e-9);
+
+        const auto alphaAt = [&image, scale, &rise](qreal y) {
+            return qAlpha(image.pixel(image.width() / 2, int((y + rise) * scale)));
+        };
+        QCOMPARE(alphaAt(-rise + 0.2), 0); // above the snow
+        QCOMPARE(alphaAt(-4), 255);        // in the pile
+        QCOMPARE(alphaAt(1), 255);         // over the Catcher's top edge
+        QCOMPARE(alphaAt(s_capUnderlap + 0.75), 0);
+    }
+
+    // Only a Catcher with a frame of its own gets the faint shadow under it.
+    const QImage framed = capImage(full, s_catcherWidth, CapStyle::Shaded, true, 8, 1.0, profile, rise);
+    const int shade = qAlpha(framed.pixel(framed.width() / 2, int(rise + s_capUnderlap + 0.75)));
+    QVERIFY(shade > 0 && shade < 128);
+
+    QVERIFY(capImage(Snowline(s_catcherWidth), s_catcherWidth, CapStyle::Contour, true, 8, 1.0, profile, rise).isNull());
 }
 
 QTEST_GUILESS_MAIN(CapTest)

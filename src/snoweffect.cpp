@@ -8,6 +8,7 @@
 #include "snoweffect.h"
 
 #include "cap.h"
+#include "capitems.h"
 #include "cappainter.h"
 #include "catcherregistry.h"
 #include "flakepainter.h"
@@ -48,6 +49,7 @@ SnowEffect::SnowEffect()
     m_snowfalls = std::make_unique<SnowfallRegistry>(m_settings);
     m_flakePainter = std::make_unique<FlakePainter>();
     m_capPainter = std::make_unique<CapPainter>();
+    m_capItems = std::make_unique<CapItems>();
 
     m_frameClock = std::make_unique<FrameClock>(m_settings.frameRateCap, &CatcherRegistry::isOutputCovered);
 
@@ -174,22 +176,6 @@ bool hasDesktopWindow(const KWinOutput *output)
     });
 }
 
-#ifndef SNOW_KWIN_LEGACY_API
-template<typename EffectsHandler>
-void chainPrePaintWindow(EffectsHandler *handler, KWin::RenderView *view, KWin::EffectWindow *window,
-                         KWin::WindowPrePaintData &data, std::chrono::milliseconds presentTime)
-{
-    if constexpr (requires(EffectsHandler *h, KWin::RenderView *v, KWin::EffectWindow *w,
-                           KWin::WindowPrePaintData &d, std::chrono::milliseconds t) {
-                      h->prePaintWindow(v, w, d, t);
-                  }) {
-        handler->prePaintWindow(view, window, data, presentTime);
-    } else {
-        handler->prePaintWindow(view, window, data);
-    }
-}
-#endif
-
 } // namespace
 
 void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::milliseconds presentTime)
@@ -198,10 +184,6 @@ void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::mil
     // schedule it belongs to: neither paintWindow nor postPaintScreen is told.
     m_paintedOutput = data.screen;
 
-    // Asked once, because asking is claiming (FrameClock::isDue), and handed to
-    // the probe so that a frame the snow did not move in can be told apart from
-    // one it was never given.
-    m_translucentWindows = 0;
     m_groundCapDrawn = false;
 
     // A monitor that one window covers shows no snow: nothing is moved or drawn
@@ -220,6 +202,9 @@ void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::mil
         return;
     }
 
+    // Asked once, because asking is claiming (FrameClock::isDue), and handed to
+    // the probe so that a frame the snow did not move in can be told apart from
+    // one it was never given.
     const bool due = m_frameClock->isDue(data.screen, FramePacer::Clock::now());
     m_probe.beginFrame(data.screen, due, presentTime, m_settings.frameRateCap);
 
@@ -234,47 +219,35 @@ void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::mil
         data.paint += data.screen->geometry();
     }
 
-    if (m_outputCovered) {
-        m_probe.requested(data.paint);
-        chainPrePaintScreen(KWin::effects, data, presentTime);
-        return;
+    // A frame the snow does not move in draws it where it stands. Either the
+    // clock is stopped, by a suspension that leaves the snow on screen, or this
+    // is somebody else's frame -- a window dragged, a video -- which repaints
+    // only what that damaged: moving the Flakes would leave the pixels they
+    // were in, outside that damage, standing until something repainted them.
+    // A covered output shows no snow, so it moves none either.
+    if (due && !m_outputCovered) {
+        stepSnow(data.screen, presentTime);
+
+        // The snow has moved, so the whole output has to be repainted for it: a
+        // Flake can be anywhere, and the pixels it was drawn in last frame are
+        // nowhere anything else reports as damaged. This is the repaint the
+        // FrameClock asked for, said again in the frame itself -- which is what
+        // makes a frame the snow rides along with as complete as one of its own.
+        data.paint += data.screen->geometry();
     }
 
-    if (!due) {
-        // Not a frame the snow moves in, for either of two reasons.
-        //
-        // The clock is stopped: a suspension that leaves the snow on screen,
-        // and somebody else is repainting. Stepping then would move the snow on
-        // by one frame every time a clock in a Panel ticks over, which is a
-        // twitch rather than an animation.
-        //
-        // Or the clock is running and this frame is not one of its: something
-        // else is painting the desktop faster than the cap -- a window being
-        // dragged, a video -- and those frames repaint only what that something
-        // damaged. The snow rides along in them, drawn where it stands; moving
-        // it would draw every Flake in its new place and leave the pixels of
-        // its old one, which are outside the damage, standing until something
-        // repaints them. That is the trail a dragged window pulls behind it,
-        // and not stepping here is what there is instead of asking for the
-        // whole screen to be repainted at somebody else's frame rate.
-        // A Cap can still be standing outside its own Catcher's geometry on a
-        // frame like this: above a Panel's top edge, above the ground's. That
-        // strip is nobody else's to ask for -- it is not inside any window's
-        // own frame, so nothing but this effect knows it has to stay current
-        // -- and skipping it here is what used to leave it to a buffer as old
-        // as the last frame that happened to repaint the whole output. Small
-        // and cheap, unlike the full-output repaint below: this is the one
-        // piece of that repaint a frame like this still owes.
-        data.paint += capHeadroomRegion(data.screen);
+    // After any step, so that the Caps show the snow as it now stands.
+    syncCapItems();
 
-        m_probe.requested(data.paint);
-        chainPrePaintScreen(KWin::effects, data, presentTime);
-        return;
-    }
+    m_probe.requested(data.paint);
+    chainPrePaintScreen(KWin::effects, data, presentTime);
+}
 
-    // KWin renders each output separately and calls this once per output per
-    // frame, with that output's own present time -- which is exactly the shape
-    // the per-output simulation wants (spec: Rendering).
+void SnowEffect::stepSnow(KWinOutput *output, std::chrono::milliseconds presentTime)
+{
+    // KWin renders each output separately and calls prePaintScreen once per
+    // output per frame, with that output's own present time -- which is exactly
+    // the shape the per-output simulation wants (spec: Rendering).
     //
     // The Catchers this output's Flakes can land on, which is not all of them:
     // landing lines are global, so the ground of a monitor standing above this
@@ -282,7 +255,7 @@ void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::mil
     // in the first pixel row (CatcherRegistry::catchersFor). A window still
     // goes in whole, so one straddling two outputs catches over all of its top
     // edge.
-    const qreal delta = m_snowfalls->advance(data.screen, presentTime, m_catchers->catchersFor(data.screen));
+    const qreal delta = m_snowfalls->advance(output, presentTime, m_catchers->catchersFor(output));
 
     // Settle after the landing, not before: the snow that just arrived is part
     // of the pile that relaxes, which is what stops a heavy frame leaving a
@@ -290,26 +263,32 @@ void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data, std::chrono::mil
     //
     // What a quickly moved window threw off goes back into this output's air,
     // and starts falling on the next step.
-    const QList<ShedSnow> shed = m_catchers->settle(data.screen, delta, m_settings);
+    const QList<ShedSnow> shed = m_catchers->settle(output, delta, m_settings);
     if (!shed.isEmpty()) {
-        if (Snowfall *snowfall = m_snowfalls->snowfallFor(data.screen)) {
+        if (Snowfall *snowfall = m_snowfalls->snowfallFor(output)) {
             snowfall->shed(shed);
         }
     }
 
     // Everything above this line is the simulation, and everything the frame
-    // costs after it is the repaint the line below asks for.
+    // costs after it is the repaint asked for around it.
     m_probe.simulated();
+}
 
-    // The snow has moved, so the whole output has to be repainted for it: a
-    // Flake can be anywhere, and the pixels it was drawn in last frame are
-    // nowhere anything else reports as damaged. This is the same full repaint
-    // the FrameClock asked for, said again in the frame itself -- which is what
-    // makes a frame the snow rides along with as complete as one of its own.
-    data.paint += data.screen->geometry();
-
-    m_probe.requested(data.paint);
-    chainPrePaintScreen(KWin::effects, data, presentTime);
+void SnowEffect::syncCapItems()
+{
+    m_capItems->beginPass();
+    const QList<Catcher *> catchers = m_catchers->catchers();
+    for (const Catcher *catcher : catchers) {
+        // The ground's Cap is painted (paintWindow). A window covering its
+        // monitor wears none, and a covered monitor shows none of the snow.
+        const KWin::EffectWindow *window = catcher->window();
+        if (window && !catcher->coversMonitor() && !m_coveredOutputs.contains(window->screen())
+            && capIsVisible(catcher->snowline())) {
+            m_capItems->show(*catcher, m_settings);
+        }
+    }
+    m_capItems->endPass();
 }
 
 void SnowEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
@@ -387,41 +366,6 @@ void SnowEffect::paintFlakes(const KWin::RenderTarget &renderTarget, const KWin:
     }
 }
 
-void SnowEffect::keepCapUnoccluded(KWin::EffectWindow *w, KWin::WindowPrePaintData &data)
-{
-    if (cappedCatcher(w)) {
-        ++m_translucentWindows;
-
-        // KWin's current WindowPrePaintData no longer exposes a usable region
-        // for extending the window's repaint above its frame. The full-output
-        // repaint requested by the frame clock keeps the Cap visible; marking
-        // the window translucent still prevents it from being treated as an
-        // opaque occluder (see ADR-0005).
-        data.setTranslucent();
-    }
-}
-
-#ifdef SNOW_KWIN_LEGACY_API
-void SnowEffect::prePaintWindow(KWin::EffectWindow *w, KWin::WindowPrePaintData &data,
-                                std::chrono::milliseconds presentTime)
-{
-    keepCapUnoccluded(w, data);
-    KWin::effects->prePaintWindow(w, data, presentTime);
-}
-#else
-void SnowEffect::prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w,
-                                KWin::WindowPrePaintData &data, std::chrono::milliseconds presentTime)
-{
-    keepCapUnoccluded(w, data);
-    chainPrePaintWindow(KWin::effects, view, w, data, presentTime);
-}
-
-void SnowEffect::prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w, KWin::WindowPrePaintData &data)
-{
-    prePaintWindow(view, w, data, monotonicMilliseconds());
-}
-#endif
-
 #ifdef SNOW_KWIN_LEGACY_API
 void SnowEffect::paintWindow(const KWin::RenderTarget &renderTarget, const KWin::RenderViewport &viewport,
                              KWin::EffectWindow *w, int mask, QRegion region,
@@ -464,36 +408,9 @@ SnowEffect::PaintResult SnowEffect::paintWindow(const KWin::RenderTarget &render
         paintFlakes(renderTarget, viewport, m_paintedOutput);
     }
 
-    if (const Catcher *catcher = cappedCatcher(w)) {
-        // After the window, so the band's underlap covers the top of the frame
-        // rather than showing a hairline of titlebar through it. Folding the
-        // window's own paint transform into the projection is what carries a
-        // Cap along with a window some effect below is moving or fading.
-        m_capPainter->paint(renderTarget, viewport,
-                            viewport.projectionMatrix() * data.toMatrix(viewport.scale()),
-                            *catcher, m_settings, data.opacity(), m_paintedRegion);
-    }
-
 #ifdef SNOW_KWIN_PAINT_RETURNS_BOOL
     return true;
 #endif
-}
-
-const Catcher *SnowEffect::cappedCatcher(KWin::EffectWindow *window) const
-{
-    const Catcher *catcher = m_catchers->catcherFor(window);
-    if (m_outputCovered || !catcher) {
-        return nullptr;
-    }
-
-    // An auto-hidden Panel keeps its geometry as well as its Snowline: KWin
-    // marks the window hidden and leaves frameGeometry exactly where it was, so
-    // there is no move to notice and the Cap has to be suppressed by asking.
-    if (window->isHidden() || catcher->coversMonitor()) {
-        return nullptr;
-    }
-
-    return capIsVisible(catcher->snowline()) ? catcher : nullptr;
 }
 
 const Catcher *SnowEffect::cappedGround() const
@@ -503,46 +420,6 @@ const Catcher *SnowEffect::cappedGround() const
         return nullptr;
     }
     return capIsVisible(ground->snowline()) ? ground : nullptr;
-}
-
-KWinRegion SnowEffect::capHeadroomRegion(KWinOutput *output) const
-{
-    KWinRegion region;
-
-    for (const Catcher *catcher : m_catchers->catchersFor(output)) {
-        // The same two questions cappedCatcher() and cappedGround() ask of a
-        // window at paint time, asked here of every Catcher on the output
-        // instead: an auto-hidden Panel or a bare Snowline draws no Cap, so
-        // there is no strip above it to protect.
-        if (catcher->coversMonitor() || (catcher->window() && catcher->window()->isHidden())) {
-            continue;
-        }
-        const Snowline &snowline = catcher->snowline();
-        if (!capIsVisible(snowline)) {
-            continue;
-        }
-
-        // Against the depth the Cap is actually drawn to, which can run ahead
-        // of `maxDepth` for a few seconds after it is lowered (capReferenceDepth)
-        // -- the same depth CapPainter shades against, so the strip this reaches
-        // is never shorter than the Cap actually drawn inside it.
-        const qreal headroom = capHeadroom(capReferenceDepth(snowline, m_settings.maxDepth));
-        const QRectF geometry = catcher->geometry();
-        // Down through the underlap and the contact shadow as well, into the
-        // Catcher's own top edge.
-        // KWin clips a window's paint to its own bounds and skips one whose
-        // clipped region is empty (WorkspaceScene::paintSimpleScreen), and
-        // the Cap is drawn from inside its window's paint: a strip that lies
-        // wholly above the frame -- a window without a shadow, a Panel -- had
-        // the background under it repainted and the Cap that stands in it
-        // never drawn back, which is a Cap blinking out for the length of one
-        // frame every time somebody else repaints.
-        const QRectF strip(geometry.left(), geometry.top() - headroom, geometry.width(),
-                           headroom + s_capUnderlap + s_capShadow);
-        region += KWinRect(strip.toAlignedRect());
-    }
-
-    return region;
 }
 
 void SnowEffect::postPaintScreen()
@@ -560,7 +437,8 @@ void SnowEffect::postPaintScreen()
     // (FramePacer) and how a desktop painting faster than the cap for its own
     // reasons costs the effect fewer frames of its own.
     m_frameClock->frameRendered(m_paintedOutput, FramePacer::Clock::now());
-    m_probe.marked(m_translucentWindows, m_groundCapDrawn);
+    // No window is marked translucent: their Caps are part of their own scene.
+    m_probe.marked(0, m_groundCapDrawn);
     m_probe.endFrame();
 
     KWin::effects->postPaintScreen();
@@ -590,6 +468,12 @@ void SnowEffect::suspensionChanged()
         m_snowfalls->clear();
     }
 
+    // KWin draws the windows' Caps itself, so they have to come off when none
+    // of the snow is to be drawn.
+    if (!m_suspension->isDrawn()) {
+        m_capItems->clear();
+    }
+
     updateFrameClock();
 }
 
@@ -608,8 +492,9 @@ bool SnowEffect::blocksDirectScanout() const
 
 int SnowEffect::requestedEffectChainPosition() const
 {
-    // Snow sits on top of the window stack, above effects that move windows
-    // around, so Caps follow their Snow Catcher rather than lagging behind it.
+    // The Flakes and the ground's Cap are painted over the frame, late in the
+    // chain. The windows' Caps are part of their windows, and so follow any
+    // effect that moves or bends them.
     return 90;
 }
 

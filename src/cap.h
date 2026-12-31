@@ -165,6 +165,28 @@ struct CapVertex {
 };
 
 /**
+ * The smoothed contour of @a snowline's Cap over a Catcher at @a geometry, as
+ * (x, depth) points from its left edge to its right, written over @a surface.
+ * See buildCapMesh(), which is drawn along it.
+ */
+void capSurface(const Snowline &snowline, const QRectF &geometry, CapStyle style, bool roundedCorners,
+                QList<QPointF> &surface);
+
+/**
+ * @a snowline's Cap over a Catcher @a width wide, as buildCapMesh() would have
+ * the GPU draw it -- every device pixel sampled at its centre -- but into an
+ * image, at @a scale device pixels a logical one. Its top-left belongs at
+ * (0, -@a rise) from the Catcher's, a whole number of device pixels up.
+ * @a profile is capProfileImage(). Premultiplied ARGB, and null when there is
+ * no snow to draw.
+ *
+ * For the Caps of windows and Panels, which are items of their window's scene
+ * (CapItems) and so need a texture of their own.
+ */
+QImage capImage(const Snowline &snowline, qreal width, CapStyle style, bool roundedCorners, qreal maximumDepth,
+                qreal scale, const QImage &profile, qreal &rise);
+
+/**
  * The triangles of @a snowline's Cap over a Catcher at @a geometry, three
  * vertices a triangle, written over @a vertices.
  *

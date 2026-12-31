@@ -25,6 +25,7 @@
 namespace Snow
 {
 
+class CapItems;
 class CapPainter;
 class Catcher;
 class CatcherRegistry;
@@ -130,41 +131,12 @@ public:
                             int mask, const KWinRegion &region, KWinOutput *screen) override;
 
     /**
-     * Stops the window about to be painted from claiming to be opaque up to
-     * its own top edge.
+     * Draws the ground's Cap just after the wallpaper, which is the one point
+     * in a frame that is over the desktop and under every window, and Flakes
+     * that stay behind windows with it.
      *
-     * A Cap stands above its window's frame geometry, in a strip KWin has no
-     * reason to expect anything in (spec: Rendering). Making room for that
-     * strip in what gets *painted* is prePaintScreen()'s job, not this one:
-     * WindowPrePaintData's own hook for it, devicePaint, is not read anywhere
-     * in KWin 6.6.6 (ADR-0005). This still has to run every frame, due or
-     * not, because a window KWin is free to treat as an opaque occluder is one
-     * it can skip repainting what is behind -- the Cap it is about to be asked
-     * to draw over its own top edge included.
-     */
-    // KWin before 6.6 hands no RenderView over (SNOW_KWIN_LEGACY_API).
-#if defined(SNOW_KWIN_LEGACY_API)
-    void prePaintWindow(KWin::EffectWindow *w, KWin::WindowPrePaintData &data,
-                        std::chrono::milliseconds presentTime) override;
-#elif defined(SNOW_KWIN_PREPAINT_HAS_PRESENT_TIME)
-    void prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w, KWin::WindowPrePaintData &data,
-                        std::chrono::milliseconds presentTime) override;
-    void prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w, KWin::WindowPrePaintData &data);
-#else
-    void prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w, KWin::WindowPrePaintData &data,
-                        std::chrono::milliseconds presentTime);
-    void prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w,
-                        KWin::WindowPrePaintData &data) override;
-#endif
-
-    /**
-     * Draws the Cap of the window being painted, over the window itself.
-     *
-     * Occlusion comes from the order KWin already paints in: this runs inside
-     * each Catcher's own pass, back to front, so a window in front covers the
-     * Cap of the one behind it without the effect clipping anything (ADR-0003).
-     * The ground's Cap is drawn here too, just after the wallpaper, which is
-     * the one point in a frame that is over the desktop and under every window.
+     * The Caps of windows and Panels are not painted here: they are part of
+     * their window's scene (CapItems), so they move, bend and fade with it.
      */
 #ifdef SNOW_KWIN_LEGACY_API
     void paintWindow(const KWin::RenderTarget &renderTarget, const KWin::RenderViewport &viewport,
@@ -206,40 +178,21 @@ public:
     int requestedEffectChainPosition() const override;
 
 private:
-    /**
-     * The part of prePaintWindow() that is the same on every KWin: a window
-     * wearing a Cap is marked translucent so KWin does not treat it as an
-     * opaque occluder of the Cap's own strip.
-     */
-    void keepCapUnoccluded(KWin::EffectWindow *w, KWin::WindowPrePaintData &data);
-
-    /**
-     * The Catcher whose Cap @a window should be wearing right now, or nullptr
-     * when it should be wearing none: it is a Panel that has auto-hidden, or
-     * there is not enough snow on it to draw.
-     *
-     * Deliberately not a question about whether the class is Solid. A class
-     * that has just been switched off still has snow on it, and that snow is
-     * melting rather than gone (spec: Behaviour) -- so it goes on being drawn
-     * until there is none of it left, which takes a second or two.
-     */
-    const Catcher *cappedCatcher(KWin::EffectWindow *window) const;
-
-    /** The same question for the ground Catcher of the output being painted. */
+    /** The ground Catcher of the output being painted, if its Cap is deep enough to draw. */
     const Catcher *cappedGround() const;
 
+    /** Move the snow of @a output on to @a presentTime: the Flakes, then the piles. */
+    void stepSnow(KWinOutput *output, std::chrono::milliseconds presentTime);
+
     /**
-     * The strip above every Catcher of @a output that is wearing a Cap right
-     * now, in global logical pixels -- the region prePaintScreen() has to add
-     * to what this frame paints so that a Cap standing above its Catcher's own
-     * geometry is never left to a stale buffer (see prePaintWindow()).
+     * Put the Caps that should show on their windows and take the others off
+     * (CapItems). A Cap shows while there is enough snow to draw, its window
+     * does not cover a monitor and its own monitor is not covered.
      *
-     * Walked fresh every frame rather than cached: a Snowline's depth changes
-     * whether or not this frame is due, so a cached headroom would go stale
-     * exactly when a settling pile needs less of it or a growing one needs
-     * more.
+     * Not a question about whether the class is Solid: a class that has just
+     * been switched off still has snow on it, melting rather than gone.
      */
-    KWinRegion capHeadroomRegion(KWinOutput *output) const;
+    void syncCapItems();
 
     /** Draw the Flakes of @a output where the frame being painted has got to. */
     void paintFlakes(const KWin::RenderTarget &renderTarget, const KWin::RenderViewport &viewport,
@@ -273,6 +226,7 @@ private:
     std::unique_ptr<SnowfallRegistry> m_snowfalls;
     std::unique_ptr<FlakePainter> m_flakePainter;
     std::unique_ptr<CapPainter> m_capPainter;
+    std::unique_ptr<CapItems> m_capItems;
     std::unique_ptr<Suspension> m_suspension;
 
     /**
@@ -317,16 +271,7 @@ private:
     bool m_groundCapPending = false;
     /** Whether Flakes that stay behind windows still have to go down in this frame. */
     bool m_flakesBehindPending = false;
-    /**
-     * How many windows this frame was marked translucent, and whether the
-     * ground's Cap was drawn -- for the probe alone.
-     *
-     * Marking a window translucent takes it out of the occluders, so what it
-     * covers is painted rather than culled. That is the one thing this effect
-     * changes about a frame that no repaint region records, which is exactly
-     * why it is worth counting when a frame costs more than it should.
-     */
-    int m_translucentWindows = 0;
+    /** Whether the ground's Cap was drawn in this frame, for the probe. */
     bool m_groundCapDrawn = false;
     /**
      * What the frame being painted may put on screen, for the Caps drawn from

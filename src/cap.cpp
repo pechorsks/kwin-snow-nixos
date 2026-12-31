@@ -165,11 +165,10 @@ static qreal curve(qreal p0, qreal p1, qreal p2, qreal p3, qreal t)
                   + (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
 }
 
-void buildCapMesh(const Snowline &snowline, const QRectF &geometry, CapStyle style, bool roundedCorners,
-                  qreal maximumDepth, QList<QPointF> &surface, QList<CapVertex> &vertices)
+void capSurface(const Snowline &snowline, const QRectF &geometry, CapStyle style, bool roundedCorners,
+                QList<QPointF> &surface)
 {
     surface.resize(0);
-    vertices.resize(0);
     const int columns = snowline.columnCount();
     if (columns <= 0) {
         return;
@@ -213,6 +212,16 @@ void buildCapMesh(const Snowline &snowline, const QRectF &geometry, CapStyle sty
         previous = here;
         here = next;
         next = after;
+    }
+}
+
+void buildCapMesh(const Snowline &snowline, const QRectF &geometry, CapStyle style, bool roundedCorners,
+                  qreal maximumDepth, QList<QPointF> &surface, QList<CapVertex> &vertices)
+{
+    vertices.resize(0);
+    capSurface(snowline, geometry, style, roundedCorners, surface);
+    if (surface.isEmpty()) {
+        return;
     }
 
     const qreal top = geometry.top();
@@ -292,6 +301,113 @@ void buildCapMesh(const Snowline &snowline, const QRectF &geometry, CapStyle sty
               QPointF(left.x(), leftLine)},
              {0, 0, 1, 1});
     });
+}
+
+/** Premultiplied @a upper over premultiplied @a lower. */
+static QRgb over(QRgb upper, QRgb lower)
+{
+    const int inverse = 255 - qAlpha(upper);
+    if (inverse == 0 || lower == 0) {
+        return upper;
+    }
+    const auto blend = [inverse](int above, int below) {
+        return above + (below * inverse + 127) / 255;
+    };
+    return qRgba(blend(qRed(upper), qRed(lower)), blend(qGreen(upper), qGreen(lower)),
+                 blend(qBlue(upper), qBlue(lower)), blend(qAlpha(upper), qAlpha(lower)));
+}
+
+QImage capImage(const Snowline &snowline, qreal width, CapStyle style, bool roundedCorners, qreal maximumDepth,
+                qreal scale, const QImage &profile, qreal &rise)
+{
+    QList<QPointF> surface;
+    capSurface(snowline, QRectF(0, 0, width, 0), style, roundedCorners, surface);
+    const bool bare = std::none_of(surface.cbegin(), surface.cend(), [](const QPointF &point) {
+        return point.y() > 0;
+    });
+    if (surface.size() < 2 || bare || width <= 0 || scale <= 0) {
+        return {};
+    }
+
+    const qreal reference = capReferenceDepth(snowline, maximumDepth);
+    const int above = int(std::ceil(capHeadroom(reference) * scale));
+    const int below = int(std::ceil((s_capUnderlap + s_capShadow) * scale));
+    rise = above / scale;
+    QImage image(std::max(1, int(std::ceil(width * scale))), above + below, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+
+    const qreal profileTop = capProfileTop(reference);
+    const qreal profileSpan = capProfileSpan(reference);
+    // A column of the profile at v, 0..1, filtered as the GPU filters it.
+    const auto sample = [&profile](int column, qreal v) {
+        const int last = profile.height() - 1;
+        const qreal position = std::clamp(v * profile.height() - 0.5, 0.0, qreal(last));
+        const int row = int(position);
+        const qreal blend = position - row;
+        const QRgb upper = reinterpret_cast<const QRgb *>(profile.constScanLine(row))[column];
+        const QRgb lower = reinterpret_cast<const QRgb *>(profile.constScanLine(std::min(row + 1, last)))[column];
+        const auto mix = [blend](int from, int to) {
+            return int(std::lround(from + (to - from) * blend));
+        };
+        return qRgba(mix(qRed(upper), qRed(lower)), mix(qGreen(upper), qGreen(lower)),
+                     mix(qBlue(upper), qBlue(lower)), mix(qAlpha(upper), qAlpha(lower)));
+    };
+
+    // The body is shaded by height alone, and the edge is one colour, so both
+    // are sampled once rather than at every pixel.
+    QList<QRgb> body(image.height());
+    for (int py = 0; py < image.height(); ++py) {
+        body[py] = sample(s_capBodyColumn, ((py + 0.5) / scale - rise - profileTop) / profileSpan);
+    }
+    const QRgb edge = sample(s_capEdgeColumn, 0.5);
+
+    // The mesh is strips along the contour, so each column of pixels is the
+    // layers of the mesh at that x, from the top down.
+    qsizetype segment = 0;
+    for (int px = 0; px < image.width(); ++px) {
+        const qreal x = (px + 0.5) / scale;
+        if (x >= width) {
+            break;
+        }
+        while (segment + 2 < surface.size() && surface.at(segment + 1).x() <= x) {
+            ++segment;
+        }
+        const QPointF &left = surface.at(segment);
+        const QPointF &right = surface.at(segment + 1);
+        const qreal along = right.x() > left.x() ? std::clamp((x - left.x()) / (right.x() - left.x()), 0.0, 1.0) : 0;
+        const qreal depth = std::lerp(left.y(), right.y(), along);
+        if (depth <= 0) {
+            continue;
+        }
+
+        const qreal surfaceY = -depth;
+        const qreal foot = std::min(s_capUnderlap, depth);
+        const qreal half = std::min(s_capEdgeWidth / 2, depth);
+        const qreal featherTop = surfaceY - half - std::min(s_capFeather, depth);
+        const qreal shade = roundedCorners ? std::min(1.0, depth / 2) : 0;
+        const qreal shadowEnd = foot + s_capShadow * shade;
+
+        const int first = std::max(0, int(std::floor((featherTop + rise) * scale)));
+        const int last = std::min(image.height() - 1,
+                                  int(std::ceil((std::max(shadowEnd, surfaceY + half) + rise) * scale)));
+        for (int py = first; py <= last; ++py) {
+            const qreal y = (py + 0.5) / scale - rise;
+            QRgb &pixel = reinterpret_cast<QRgb *>(image.scanLine(py))[px];
+            if (y >= foot && y < shadowEnd) {
+                pixel = over(sample(s_capShadowColumn, 1 - shade + (y - foot) / s_capShadow), pixel);
+            }
+            if (y >= surfaceY && y < foot) {
+                pixel = over(body.at(py), pixel);
+            }
+            if (y >= surfaceY - half && y < surfaceY + half) {
+                pixel = over(edge, pixel);
+            }
+            if (y >= featherTop && y < surfaceY - half) {
+                pixel = over(sample(s_capFeatherColumn, (y - featherTop) / (surfaceY - half - featherTop)), pixel);
+            }
+        }
+    }
+    return image;
 }
 
 /** @a colour at @a alpha, which is how the prototype states its stops. */

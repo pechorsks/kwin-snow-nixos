@@ -50,6 +50,9 @@ kwriteconfig6 --file kwinrc --group Plugins --key snowEnabled false
   flutter as they fall.
 - **Smoother snow piles**, with rounded mounds, a soft anti-aliased edge and a
   faint shadow onto the window under them.
+- **Snow moves with its window**: each pile is part of the window's own scene,
+  so Wobbly Windows bends it, and Magic Lamp, Overview and desktop switching
+  carry it along.
 - **Frame rate matched to each monitor** by default (at most 120 fps, always a
   whole fraction of the refresh rate, so it moves evenly).
 - **No piles on windows that cover a monitor**, maximised or fullscreen.
